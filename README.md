@@ -14,13 +14,23 @@ rpool/ROOT/ubuntu_x1kp2w/srv      bpool/BOOT/ubuntu_x1kp2w   ... (~20 datasets)
 This project gives you:
 
 ```
-NAME    MOUNTPOINT
-bpool   /boot          (2-way mirror)
-rpool   /              (2-way mirror, encrypted, LUKS keystore for clevis)
+NAME          MOUNTPOINT
+bpool         -              (2-way mirror)
+bpool/boot    /boot
+rpool         -              (2-way mirror, encrypted, LUKS keystore for clevis)
+rpool/root    /
 ```
 
-The pool **root datasets are the filesystems**. Nothing nested, no zsys
-UUID litter (zsys is dead anyway; nothing in 26.04 needs that layout).
+One dataset per pool. No nesting, no zsys UUID litter (zsys is dead
+anyway; nothing in 26.04 needs that layout).
+
+There is also `--flat` (the pool root datasets ARE the filesystems, zero
+child datasets): the ZFS side of it works — pools were created, encrypted
+and populated on real hardware — but `update-grub` (Ubuntu's
+`/etc/grub.d/10_linux_zfs` generator, ~1000 lines of `set -e` shell
+that's only CI-tested against the nested layout) failed during curthooks
+on first contact, which aborts the install before late-commands can
+patch around it. Treat `--flat` as experimental until that's root-caused.
 
 ## How it works
 
@@ -115,22 +125,21 @@ no interaction, ending in a reboot.
 Defaults are VM-friendly (`/dev/vda`, `/dev/vdb`) so the bare command
 with just credentials works for the test loop below.
 
-## Clevis / TPM auto-unlock (`--clevis`)
+## Clevis / TPM auto-unlock — later, not here
 
-The flag installs clevis packages into the target plus two pieces of glue:
+Out of scope for the installer: the LUKS keystore zvol
+(`/dev/zvol/rpool/keystore`) is the binding point, and it exists
+regardless. On the installed system (26.04 = dracut):
 
-* `/usr/local/sbin/clevis-keystore-bind` — run once as root on the real
-  machine to bind `/dev/zvol/rpool/keystore` to the TPM2 (PCR 7 by
-  default) and refresh the initramfs. Your passphrase stays valid as a
-  fallback keyslot.
-* an initramfs `init-premount` script that imports rpool with `-N`,
-  clevis-unlocks the keystore, loads the pool key, and gets out of the
-  way. If the TPM says no (or there's no binding), it exits silently and
-  the stock passphrase prompt appears.
+```sh
+apt install clevis clevis-luks clevis-tpm2 clevis-dracut tpm2-tools
+clevis luks bind -d /dev/zvol/rpool/keystore tpm2 '{"pcr_bank":"sha256","pcr_ids":"7"}'
+dracut -f
+```
 
-**This glue is the most experimental part** — Ubuntu's zfs initramfs
-keystore flow has to tolerate the key already being loaded. Test with
-swtpm (see the commented block in `test/run-vm.sh`) before relying on it.
+The install-time passphrase stays valid as a fallback keyslot. Whether
+clevis-dracut unlocks a non-crypttab LUKS zvol early enough in boot is a
+thing to test then — not an installer concern.
 
 ## Test loop (do this before real hardware)
 
@@ -199,6 +208,4 @@ Known things the VM loop may surface, with planned fixes already in place:
 | path | purpose |
 |---|---|
 | `generate.sh` | emits `out/user-data` + `out/meta-data` + `out/seed.iso` |
-| `files/clevis-keystore-bind.sh` | one-shot TPM2 binding helper (installed to target) |
-| `files/zfs-keystore-clevis-initramfs.sh` | initramfs unlock hook (installed to target) |
 | `test/run-vm.sh` | 2-disk UEFI QEMU harness for the iterate-until-green loop |

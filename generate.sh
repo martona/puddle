@@ -2,10 +2,12 @@
 #
 # debiquity — generate an Ubuntu 26.04 autoinstall config that produces:
 #   * mirrored bpool + rpool across two disks
-#   * a perfectly flat ZFS layout: the pool root datasets ARE the filesystems
-#     (rpool -> /, bpool -> /boot); no ROOT/ubuntu_XXXX, no USERDATA, no var/*
+#   * a minimal flat ZFS layout: exactly one dataset per pool
+#     (rpool/root -> /, bpool/boot -> /boot); no ROOT/ubuntu_XXXX, no
+#     USERDATA, no var/* (--flat drops even those two datasets; experimental)
 #   * fully unattended install (identity + ZFS passphrase supplied here)
-#   * rpool encrypted with the Ubuntu LUKS-keystore scheme (clevis-bindable)
+#   * rpool encrypted with the Ubuntu LUKS-keystore scheme (clevis-bindable
+#     later, at your leisure — the keystore zvol is the binding point)
 #
 # The installer itself is NOT modified; everything is driven through
 # subiquity's autoinstall + curtin storage actions. The one thing curtin
@@ -17,7 +19,7 @@
 # Usage example (defaults target a 2-disk QEMU VM):
 #   ./generate.sh --disk1 /dev/vda --disk2 /dev/vdb \
 #       --user marton --password changeme --zfs-passphrase hunter2 \
-#       --hostname mybox --clevis
+#       --hostname mybox
 #
 set -euo pipefail
 
@@ -33,7 +35,7 @@ DQ_REALNAME=
 DQ_HOSTNAME=debiquity
 ZFS_PASSPHRASE=
 ENCRYPTION=1
-CLEVIS=0
+FLAT=0
 ESP_SIZE=1G
 BPOOL_SIZE=2G
 LOCALE=en_US.UTF-8
@@ -60,7 +62,10 @@ Options:
   --hostname NAME       hostname                  (default debiquity)
   --zfs-passphrase PW   keystore passphrase; required unless --no-encryption
   --no-encryption       plaintext rpool
-  --clevis              install clevis in target + TPM2 keystore unlock glue
+  --flat                EXPERIMENTAL: no datasets at all; the pool root
+                        datasets are / and /boot. Failed update-grub
+                        (10_linux_zfs) on first hardware contact — default
+                        is now one dataset per pool (rpool/root, bpool/boot)
   --esp-size SIZE       EFI system partition size (default 1G)
   --bpool-size SIZE     boot pool partition size  (default 2G)
   --locale L            (default en_US.UTF-8)
@@ -82,7 +87,7 @@ while [ $# -gt 0 ]; do
         --hostname)       DQ_HOSTNAME=$2; shift 2 ;;
         --zfs-passphrase) ZFS_PASSPHRASE=$2; shift 2 ;;
         --no-encryption)  ENCRYPTION=0; shift ;;
-        --clevis)         CLEVIS=1; shift ;;
+        --flat)           FLAT=1; shift ;;
         --esp-size)       ESP_SIZE=$2; shift 2 ;;
         --bpool-size)     BPOOL_SIZE=$2; shift 2 ;;
         --locale)         LOCALE=$2; shift 2 ;;
@@ -102,9 +107,6 @@ err() { echo "error: $*" >&2; exit 1; }
 [ "$DISK1" != "$DISK2" ] || err "--disk1 and --disk2 must differ"
 if [ "$ENCRYPTION" = 1 ] && [ -z "$ZFS_PASSPHRASE" ]; then
     err "--zfs-passphrase is required (or pass --no-encryption)"
-fi
-if [ "$CLEVIS" = 1 ] && [ "$ENCRYPTION" = 0 ]; then
-    err "--clevis makes no sense with --no-encryption"
 fi
 if [ -z "$DQ_PASSWORD_HASH" ] && [ -z "$DQ_PASSWORD" ]; then
     err "provide --password or --password-hash"
@@ -240,6 +242,16 @@ EOF
 fi
 
 # --- storage
+# In the default layout the pool roots hold the mountpoint (inherited) but
+# canmount=off; one child dataset per pool is the actual filesystem —
+# the shape Ubuntu's 10_linux_zfs GRUB generator is tested against.
+# With --flat the pool roots ARE the filesystems (canmount=on, no datasets).
+if [ "$FLAT" = 1 ]; then
+    POOL_CANMOUNT="'on'"
+else
+    POOL_CANMOUNT="'off'"
+fi
+
 cat >> "$UD" <<EOF
 
   storage:
@@ -304,7 +316,7 @@ cat >> "$UD" <<EOF
           feature@lz4_compress: enabled
           feature@spacemap_histogram: enabled
         fs_properties:
-          canmount: 'on'
+          canmount: $POOL_CANMOUNT
           acltype: posixacl
           atime: null
           compression: lz4
@@ -313,10 +325,19 @@ cat >> "$UD" <<EOF
           relatime: 'on'
           sync: standard
           xattr: sa
+EOF
 
-      # rpool: the pool root dataset IS /. canmount:'on' overrides curtin's
-      # canmount=off default and makes subiquity treat the zpool itself as
-      # the rootfs mount (MountlikeNames includes "zpool").
+if [ "$FLAT" = 0 ]; then
+    cat >> "$UD" <<EOF
+      - {type: zfs, id: bpool-boot, pool: bpool, volume: /boot,
+         properties: {canmount: 'on', mountpoint: /boot}}
+EOF
+fi
+
+cat >> "$UD" <<EOF
+
+      # rpool: mountpoint / inherited from the pool root; the actual rootfs
+      # is rpool/root (or the pool root itself with --flat).
       - type: zpool
         id: rpool
         pool: rpool
@@ -337,7 +358,7 @@ cat >> "$UD" <<EOF
           autotrim: 'on'
           version: null
         fs_properties:
-          canmount: 'on'
+          canmount: $POOL_CANMOUNT
           acltype: posixacl
           atime: null
           compression: lz4
@@ -348,6 +369,13 @@ cat >> "$UD" <<EOF
           sync: standard
           xattr: sa
 EOF
+
+if [ "$FLAT" = 0 ]; then
+    cat >> "$UD" <<EOF
+      - {type: zfs, id: rpool-root, pool: rpool, volume: /root,
+         properties: {canmount: 'on', mountpoint: /}}
+EOF
+fi
 
 # --- late-commands
 cat >> "$UD" <<EOF
@@ -393,21 +421,22 @@ cat >> "$UD" <<EOF
       > /target/etc/zfs/zfs-list.cache/rpool'
     - rm -f /etc/zfs/zfs-list.cache/bpool /etc/zfs/zfs-list.cache/rpool
 
-    # ---- make sure the target can actually boot from zfs
+    # ---- verify the target can boot from zfs (verification ONLY — no apt:
+    # the install may be offline, and curtin curthooks already installs
+    # zfs-initramfs or zfs-dracut to match the target's initrd system,
+    # raising if it can't). 26.04 is dracut-based.
     - >-
       curtin in-target --target=/target -- sh -c
       'dpkg -s zfs-initramfs >/dev/null 2>&1 ||
-      apt-get install -y zfsutils-linux zfs-initramfs'
+      dpkg -s zfs-dracut >/dev/null 2>&1'
 
-    # ---- flat-layout GRUB guard: Ubuntu's 10_linux_zfs expects the nested
-    # BOOT/ROOT dataset scheme; if grub.cfg came out without a zfs root,
-    # fall back to upstream 10_linux (which handles pool-root fine) and
-    # fail loudly if that still didn't work.
+    # ---- GRUB sanity check, verification ONLY. 10_linux_zfs writes
+    # entries as root=ZFS="rpool/root" (quoted!), so match just the key.
+    # NO fallback to 10_linux: Ubuntu patches it to skip zfs entirely, so
+    # disabling 10_linux_zfs would leave grub.cfg with no kernel entries.
     - >-
       curtin in-target --target=/target -- sh -c
-      'grep -q "root=ZFS=rpool" /boot/grub/grub.cfg ||
-      { [ -e /etc/grub.d/10_linux_zfs ] && chmod -x /etc/grub.d/10_linux_zfs;
-      update-grub && grep -q "root=ZFS=rpool" /boot/grub/grub.cfg; }'
+      'grep -q "root=ZFS=" /boot/grub/grub.cfg'
 
     # ---- zram swap (nothing swap-shaped on the pools)
     - >-
@@ -418,30 +447,6 @@ cat >> "$UD" <<EOF
       'apt-get install -y systemd-zram-generator ||
       echo "WARNING: zram generator not installed (no network?)"'
 EOF
-
-if [ "$CLEVIS" = 1 ]; then
-    B64_BIND=$(base64 -w0 < "$SCRIPT_DIR/files/clevis-keystore-bind.sh")
-    B64_HOOK=$(base64 -w0 < "$SCRIPT_DIR/files/zfs-keystore-clevis-initramfs.sh")
-    cat >> "$UD" <<EOF
-
-    # ---- clevis: packages + TPM2 keystore-unlock glue (EXPERIMENTAL).
-    # Binding happens post-first-boot on the real machine:
-    #   sudo clevis-keystore-bind
-    - >-
-      curtin in-target --target=/target -- apt-get install -y
-      clevis clevis-luks clevis-tpm2 clevis-initramfs tpm2-tools
-    - >-
-      sh -c 'echo $B64_BIND | base64 -d
-      > /target/usr/local/sbin/clevis-keystore-bind &&
-      chmod 0755 /target/usr/local/sbin/clevis-keystore-bind'
-    - mkdir -p /target/etc/initramfs-tools/scripts/init-premount
-    - >-
-      sh -c 'echo $B64_HOOK | base64 -d
-      > /target/etc/initramfs-tools/scripts/init-premount/zfs-keystore-clevis &&
-      chmod 0755 /target/etc/initramfs-tools/scripts/init-premount/zfs-keystore-clevis'
-    - curtin in-target --target=/target -- update-initramfs -u
-EOF
-fi
 
 cat >> "$UD" <<EOF
 

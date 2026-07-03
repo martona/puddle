@@ -67,7 +67,7 @@ if [ "$BOOT_INSTALLED" = 0 ]; then
     echo ">>> at GRUB: press 'e', append ' autoinstall' to the linux line, F10"
 fi
 
-# to test clevis/TPM in the VM, install swtpm and uncomment:
+# to test TPM-dependent things in the VM, install swtpm and uncomment:
 # mkdir -p "$WORK/tpm"
 # swtpm socket --tpmstate dir="$WORK/tpm" --ctrl type=unixio,path="$WORK/tpm/sock" --tpm2 &
 # ARGS+=(-chardev "socket,id=chrtpm,path=$WORK/tpm/sock"
