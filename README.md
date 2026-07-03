@@ -1,7 +1,7 @@
-# debiquity
+# puddle
 
 Unattended Ubuntu 26.04 ZFS-on-root install with **mirrored pools** and a
-**perfectly flat dataset layout** — without modifying the installer.
+**minimal flat dataset layout**.
 
 The stock guided-ZFS install gives you a single-disk vdev and this:
 
@@ -35,8 +35,8 @@ patch around it. Treat `--flat` as experimental until that's root-caused.
 ## How it works
 
 No installer patching. Everything is driven through subiquity's
-**autoinstall** with an explicit curtin `storage.config` — the same
-mechanism the GUI uses internally, minus the GUI's opinions:
+**autoinstall** with an explicit curtin `storage.config`; the same
+mechanism the GUI uses internally:
 
 1. Both disks get identical GPT: ESP (1G) + bpool partition (2G) + rpool
    partition (rest).
@@ -83,7 +83,7 @@ mechanism the GUI uses internally, minus the GUI's opinions:
 ./generate.sh \
     --disk1 /dev/disk/by-id/nvme-FOO --disk2 /dev/disk/by-id/nvme-BAR \
     --user marton --password '...' --zfs-passphrase '...' \
-    --hostname mybox --clevis
+    --hostname mybox
 ```
 
 Produces `out/user-data`, `out/meta-data`, and a NoCloud CIDATA seed ISO
@@ -93,10 +93,12 @@ the first available of `cloud-localds`, `xorriso`, `genisoimage`,
 COM API, so no extra tooling is needed anywhere. Only `user-data` and
 `meta-data` are staged into the image, never stray files from `out/`.
 A FAT32 USB stick labeled `CIDATA` containing the two files works
-instead of the seed ISO. Either way the seed **contains the ZFS
-passphrase** — wipe it after installing.
+instead of the seed ISO too. Either way the seed **contains the ZFS
+passphrase**; wipe it after installing. Or better yet, use a throwaway
+password and ZFS passphrase in the config, then `passwd` / `sudo cryptsetup luksChangeKey /dev/zvol/rpool/keystore`
+after the OS is up and running.
 
-### Disk selection — read this before pointing at real hardware
+### Disk selection
 
 Subiquity matches a disk action's `path:` by **exact string equality
 against the probed kernel node** (`/dev/nvme0n1`, `/dev/sda` — see
@@ -118,7 +120,7 @@ List valid names from the live environment with `ls -l /dev/disk/by-id/`
 or `lsblk -o NAME,MODEL,SERIAL`.
 
 The `zpool attach` late-commands don't depend on disk paths at all: all
-six partitions carry GPT partition names (`DQ-ESP-A` … `DQ-RPOOL-B`) and
+six partitions carry GPT partition names (`PDL-ESP-A` … `PDL-RPOOL-B`) and
 the mirrors are attached via `/dev/disk/by-partlabel/`.
 
 Then boot the **Ubuntu 26.04 Desktop ISO** with the seed attached as a
@@ -129,7 +131,7 @@ no interaction, ending in a reboot.
 Defaults are VM-friendly (`/dev/vda`, `/dev/vdb`) so the bare command
 with just credentials works for the test loop below.
 
-## Clevis / TPM auto-unlock — later, not here
+## Clevis / TPM auto-unlock
 
 Out of scope for the installer: the LUKS keystore zvol
 (`/dev/zvol/rpool/keystore`) is the binding point, and it exists
@@ -141,58 +143,7 @@ clevis luks bind -d /dev/zvol/rpool/keystore tpm2 '{"pcr_bank":"sha256","pcr_ids
 dracut -f
 ```
 
-The install-time passphrase stays valid as a fallback keyslot. Whether
-clevis-dracut unlocks a non-crypttab LUKS zvol early enough in boot is a
-thing to test then — not an installer concern.
-
-## Test loop (do this before real hardware)
-
-This was built *blind* — the design is verified against installer source,
-but only a VM run proves it. Iterate:
-
-```sh
-./generate.sh --user test --password test --zfs-passphrase test
-test/run-vm.sh ~/isos/ubuntu-26.04-desktop-amd64.iso --fresh
-# after install+reboot:
-test/run-vm.sh --boot-installed
-```
-
-Checklist for a successful run:
-
-- [ ] installer runs to completion with zero dialogs
-- [ ] first boot reaches the keystore passphrase prompt, then the desktop
-- [ ] `zpool status` shows `mirror-0` in both pools, no resilver pending
-- [ ] `zfs list` shows exactly: `bpool`, `rpool`, `rpool/keystore` — nothing else
-- [ ] `zpool get compatibility,version bpool` sane; `zfs get encryption rpool` = aes-256-gcm
-- [ ] `findmnt /boot /boot/efi` correct; second ESP populated
-      (`efibootmgr -v` shows entries for both disks)
-- [ ] survives `zpool offline rpool <disk1-part>` + reboot from disk 2
-      (detach/reattach to restore)
-- [ ] kernel update (`apt install --reinstall linux-image-generic`) →
-      `update-grub` still emits `root=ZFS=rpool` entries
-
-Known things the VM loop may surface, with planned fixes already in place:
-
-* **GRUB menu generation**: Ubuntu's `/etc/grub.d/10_linux_zfs` was
-  written for the nested layout. A late-command checks `grub.cfg` for
-  `root=ZFS=rpool` and, if missing, disables `10_linux_zfs` so upstream
-  `10_linux` (which handles pool-root fine: `LINUX_ROOT_DEVICE=ZFS=rpool`)
-  takes over — and fails the install loudly if even that didn't work.
-* **Subiquity validator quirks** on a zpool with zero `zfs` children:
-  believed fine per `ai-zfs-efi-simple.yaml`; if 26.04 regressed this,
-  fallback is one dataset per pool (`bpool/boot`, `rpool/root`) — still
-  flat, just not pool-root-flat.
-* **grub-multi-install** behavior with two ESPs marked `grub_device`:
-  if it only writes the first ESP, add a manual clone + `efibootmgr -c`
-  late-command.
-
-## Caveats you accepted by going flat
-
-* **No boot environments, ever.** Pool root datasets can't be renamed,
-  destroyed, or clone-swapped. Snapshots + rollback still work.
-* Rescue systems must import with `zpool import -R /mnt rpool` or the
-  pool will try to mount over the rescue root.
-* UEFI only. (BIOS + mirrored ZFS boot is a different, worse adventure.)
+The install-time passphrase stays as a fallback keyslot.
 
 ## Security notes
 
@@ -201,7 +152,7 @@ Known things the VM loop may surface, with planned fixes already in place:
   hash. The late-commands shred the in-installer keyfile and delete the
   installer's saved copy of the config, but **the seed USB/ISO itself
   still holds it — wipe or destroy the seed after installing**, and
-  consider `zfs change-key rpool` / rotating the LUKS passphrase
+  consider rotating the LUKS passphrase
   (`cryptsetup luksChangeKey /dev/zvol/rpool/keystore`) afterwards if
   the seed ever left your hands.
 * bpool (and the ESP) are necessarily unencrypted; kernels and initrds

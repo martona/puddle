@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# debiquity — generate an Ubuntu 26.04 autoinstall config that produces:
+# puddle — generate an Ubuntu 26.04 autoinstall config that produces:
 #   * mirrored bpool + rpool across two disks
 #   * a minimal flat ZFS layout: exactly one dataset per pool
 #     (rpool/root -> /, bpool/boot -> /boot); no ROOT/ubuntu_XXXX, no
@@ -28,11 +28,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # ---------------------------------------------------------------- defaults --
 DISK1=/dev/vda
 DISK2=/dev/vdb
-DQ_USER=ubuntu
-DQ_PASSWORD=
-DQ_PASSWORD_HASH=
-DQ_REALNAME=
-DQ_HOSTNAME=debiquity
+PDL_USER=ubuntu
+PDL_PASSWORD=
+PDL_PASSWORD_HASH=
+PDL_REALNAME=
+PDL_HOSTNAME=puddle
 SEED_OUT=
 ZFS_PASSPHRASE=
 ENCRYPTION=1
@@ -45,7 +45,7 @@ TIMEZONE=geoip
 OUT_DIR="$SCRIPT_DIR/out"
 
 usage() {
-    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
     cat <<'EOF'
 Options:
   --disk1 SPEC          first disk (default /dev/vda)
@@ -60,7 +60,7 @@ Options:
   --password PW         admin password (hashed at generation time)
   --password-hash H     pre-hashed password (crypt/$6$; overrides --password)
   --realname NAME       GECOS real name           (default: username)
-  --hostname NAME       hostname                  (default debiquity)
+  --hostname NAME       hostname                  (default puddle)
   --zfs-passphrase PW   keystore passphrase; required unless --no-encryption
   --no-encryption       plaintext rpool
   --flat                EXPERIMENTAL: no datasets at all; the pool root
@@ -82,11 +82,11 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --disk1)          DISK1=$2; shift 2 ;;
         --disk2)          DISK2=$2; shift 2 ;;
-        --user)           DQ_USER=$2; shift 2 ;;
-        --password)       DQ_PASSWORD=$2; shift 2 ;;
-        --password-hash)  DQ_PASSWORD_HASH=$2; shift 2 ;;
-        --realname)       DQ_REALNAME=$2; shift 2 ;;
-        --hostname)       DQ_HOSTNAME=$2; shift 2 ;;
+        --user)           PDL_USER=$2; shift 2 ;;
+        --password)       PDL_PASSWORD=$2; shift 2 ;;
+        --password-hash)  PDL_PASSWORD_HASH=$2; shift 2 ;;
+        --realname)       PDL_REALNAME=$2; shift 2 ;;
+        --hostname)       PDL_HOSTNAME=$2; shift 2 ;;
         --zfs-passphrase) ZFS_PASSPHRASE=$2; shift 2 ;;
         --no-encryption)  ENCRYPTION=0; shift ;;
         --flat)           FLAT=1; shift ;;
@@ -102,7 +102,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-[ -n "$DQ_REALNAME" ] || DQ_REALNAME=$DQ_USER
+[ -n "$PDL_REALNAME" ] || PDL_REALNAME=$PDL_USER
 
 # ------------------------------------------------------------- validation --
 err() { echo "error: $*" >&2; exit 1; }
@@ -111,27 +111,27 @@ err() { echo "error: $*" >&2; exit 1; }
 if [ "$ENCRYPTION" = 1 ] && [ -z "$ZFS_PASSPHRASE" ]; then
     err "--zfs-passphrase is required (or pass --no-encryption)"
 fi
-if [ -z "$DQ_PASSWORD_HASH" ] && [ -z "$DQ_PASSWORD" ]; then
+if [ -z "$PDL_PASSWORD_HASH" ] && [ -z "$PDL_PASSWORD" ]; then
     err "provide --password or --password-hash"
 fi
 
 # --------------------------------------------------------- password hash ---
-if [ -z "$DQ_PASSWORD_HASH" ]; then
+if [ -z "$PDL_PASSWORD_HASH" ]; then
     if command -v openssl >/dev/null 2>&1; then
-        DQ_PASSWORD_HASH=$(openssl passwd -6 "$DQ_PASSWORD")
+        PDL_PASSWORD_HASH=$(openssl passwd -6 "$PDL_PASSWORD")
     elif command -v python3 >/dev/null 2>&1 &&
          python3 -c 'import crypt' 2>/dev/null; then
-        DQ_PASSWORD_HASH=$(python3 -c "import crypt,sys; print(crypt.crypt(sys.argv[1], crypt.mksalt(crypt.METHOD_SHA512)))" "$DQ_PASSWORD")
+        PDL_PASSWORD_HASH=$(python3 -c "import crypt,sys; print(crypt.crypt(sys.argv[1], crypt.mksalt(crypt.METHOD_SHA512)))" "$PDL_PASSWORD")
     elif mkpasswd -m sha-512 x 2>/dev/null | grep -q '^\$6\$'; then
         # the whois-package mkpasswd, not the expect one
-        DQ_PASSWORD_HASH=$(mkpasswd -m sha-512 "$DQ_PASSWORD")
+        PDL_PASSWORD_HASH=$(mkpasswd -m sha-512 "$PDL_PASSWORD")
     else
         err "need openssl, python3(<3.13), or mkpasswd(whois) to hash the password; or pass --password-hash"
     fi
 fi
-case "$DQ_PASSWORD_HASH" in
+case "$PDL_PASSWORD_HASH" in
     \$*) : ;;
-    *) err "password hash does not look like a crypt hash: $DQ_PASSWORD_HASH" ;;
+    *) err "password hash does not look like a crypt hash: $PDL_PASSWORD_HASH" ;;
 esac
 
 # ----------------------------------------------------------- disk matching --
@@ -219,10 +219,10 @@ autoinstall:
   timezone: $TIMEZONE
 
   identity:
-    realname: '$DQ_REALNAME'
-    hostname: $DQ_HOSTNAME
-    username: $DQ_USER
-    password: '$DQ_PASSWORD_HASH'
+    realname: '$PDL_REALNAME'
+    hostname: $PDL_HOSTNAME
+    username: $PDL_USER
+    password: '$PDL_PASSWORD_HASH'
 
   refresh-installer:
     update: false
@@ -273,10 +273,10 @@ cat >> "$UD" <<EOF
       # /dev/disk/by-partlabel/ handles regardless of device naming.
       - {type: partition, id: esp1, device: disk1, number: 1, size: $ESP_SIZE,
          flag: boot, wipe: superblock, grub_device: true,
-         partition_name: DQ-ESP-A}
+         partition_name: PDL-ESP-A}
       - {type: partition, id: esp2, device: disk2, number: 1, size: $ESP_SIZE,
          flag: boot, wipe: superblock, grub_device: true,
-         partition_name: DQ-ESP-B}
+         partition_name: PDL-ESP-B}
       - {type: format, id: esp1-fs, volume: esp1, fstype: fat32, label: EFI1}
       - {type: format, id: esp2-fs, volume: esp2, fstype: fat32, label: EFI2}
       - {type: mount, id: esp1-mount, device: esp1-fs, path: /boot/efi}
@@ -285,13 +285,13 @@ cat >> "$UD" <<EOF
       # (curtin has no mirror support) and mirrored via 'zpool attach' in
       # late-commands.
       - {type: partition, id: bpart1, device: disk1, number: 2,
-         size: $BPOOL_SIZE, wipe: superblock, partition_name: DQ-BPOOL-A}
+         size: $BPOOL_SIZE, wipe: superblock, partition_name: PDL-BPOOL-A}
       - {type: partition, id: bpart2, device: disk2, number: 2,
-         size: $BPOOL_SIZE, wipe: superblock, partition_name: DQ-BPOOL-B}
+         size: $BPOOL_SIZE, wipe: superblock, partition_name: PDL-BPOOL-B}
       - {type: partition, id: rpart1, device: disk1, number: 3, size: -1,
-         wipe: superblock, partition_name: DQ-RPOOL-A}
+         wipe: superblock, partition_name: PDL-RPOOL-A}
       - {type: partition, id: rpart2, device: disk2, number: 3, size: -1,
-         wipe: superblock, partition_name: DQ-RPOOL-B}
+         wipe: superblock, partition_name: PDL-RPOOL-B}
 
       # bpool: the pool root dataset IS /boot. GRUB-readable feature set
       # copied verbatim from subiquity's guided-zfs code
@@ -391,11 +391,11 @@ cat >> "$UD" <<EOF
     - >-
       sh -c 'set -e;
       old=\$(zpool status -P bpool | awk '\''\$1 ~ /^\\// {print \$1; exit}'\'');
-      zpool attach -w bpool "\$old" /dev/disk/by-partlabel/DQ-BPOOL-B'
+      zpool attach -w bpool "\$old" /dev/disk/by-partlabel/PDL-BPOOL-B'
     - >-
       sh -c 'set -e;
       old=\$(zpool status -P rpool | awk '\''\$1 ~ /^\\// {print \$1; exit}'\'');
-      zpool attach -w rpool "\$old" /dev/disk/by-partlabel/DQ-RPOOL-B'
+      zpool attach -w rpool "\$old" /dev/disk/by-partlabel/PDL-RPOOL-B'
 
     # ---- pool cachefile + zfs-list.cache into the target, post-attach so
     # they describe the mirrored pools (avoids LP: #1993318; same dance as
@@ -463,8 +463,8 @@ EOF
 
 # ------------------------------------------------------------- meta-data ---
 cat > "$OUT_DIR/meta-data" <<EOF
-instance-id: debiquity-$(date +%s)
-local-hostname: $DQ_HOSTNAME
+instance-id: puddle-$(date +%s)
+local-hostname: $PDL_HOSTNAME
 EOF
 
 # ------------------------------------------------------- optional checks ---
