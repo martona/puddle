@@ -24,6 +24,7 @@ rpool/root    /
 One dataset per pool. No nesting, no zsys UUID litter (zsys is dead
 anyway; nothing in 26.04 needs that layout).
 
+<!--
 There is also `--flat` (the pool root datasets ARE the filesystems, zero
 child datasets): the ZFS side of it works — pools were created, encrypted
 and populated on real hardware — but `update-grub` (Ubuntu's
@@ -31,28 +32,30 @@ and populated on real hardware — but `update-grub` (Ubuntu's
 that's only CI-tested against the nested layout) failed during curthooks
 on first contact, which aborts the install before late-commands can
 patch around it. Treat `--flat` as experimental until that's root-caused.
+-->
 
 ## How it works
 
-No installer patching. Everything is driven through subiquity's
+Everything is driven through subiquity's
 **autoinstall** with an explicit curtin `storage.config`; the same
 mechanism the GUI uses internally:
 
-1. Both disks get identical GPT: ESP (1G) + bpool partition (2G) + rpool
+1. Both disks get identical GPT: ESP (1G) + bpool partition (2G, configurable) + rpool
    partition (rest).
 2. `zpool` storage actions build **flat** bpool/rpool on **disk 1 only**
    (curtin's `zpool create` cannot express a mirror — a multi-vdev list
    silently makes a *stripe*; verified in `curtin/block/zfs.py`).
 3. `late-commands` run `zpool attach -w` for each pool onto disk 2's
-   partitions. An attached vdev becomes a first-class `mirror-0` —
+   partitions. An attached vdev becomes a first-class `mirror-0`,
    indistinguishable from a create-time mirror. Resilvering a fresh
-   install takes seconds to minutes.
+   install takes seconds.
 4. Both ESPs are marked `grub_device: true` so Ubuntu's grub-multi-install
    maintains both on package updates; only the first is fstab-mounted at
    `/boot/efi`.
 5. Identity (user/password hash) and the ZFS keystore passphrase are
    supplied in the config; zero prompts.
 
+<!--
 ### Facts verified from source (subiquity & curtin @ mid-2026 main)
 
 * A zpool with `canmount: 'on'` + `mountpoint: /` **is accepted as the
@@ -76,6 +79,7 @@ mechanism the GUI uses internally:
   late-commands is required to avoid boot-time mount breakage
   (LP: #1993318) — lifted from subiquity's example and done *after* the
   attach so the caches describe the mirrors.
+-->
 
 ## Usage
 
@@ -127,9 +131,6 @@ Then boot the **Ubuntu 26.04 Desktop ISO** with the seed attached as a
 second CD/USB, press `e` at GRUB, append the word `autoinstall` to the
 `linux` line, and boot. It wipes both disks and runs to completion with
 no interaction, ending in a reboot.
-
-Defaults are VM-friendly (`/dev/vda`, `/dev/vdb`) so the bare command
-with just credentials works for the test loop below.
 
 ## Clevis / TPM auto-unlock
 
