@@ -33,6 +33,7 @@ DQ_PASSWORD=
 DQ_PASSWORD_HASH=
 DQ_REALNAME=
 DQ_HOSTNAME=debiquity
+SEED_OUT=
 ZFS_PASSPHRASE=
 ENCRYPTION=1
 FLAT=0
@@ -72,6 +73,7 @@ Options:
   --keyboard L          keyboard layout           (default us)
   --timezone TZ         (default geoip)
   --out DIR             output directory          (default ./out)
+  --iso PATH            seed ISO output path      (default <out>/seed.iso)
 EOF
     exit "${1:-0}"
 }
@@ -94,6 +96,7 @@ while [ $# -gt 0 ]; do
         --keyboard)       KB_LAYOUT=$2; shift 2 ;;
         --timezone)       TIMEZONE=$2; shift 2 ;;
         --out)            OUT_DIR=$2; shift 2 ;;
+        --iso)            SEED_OUT=$2; shift 2 ;;
         -h|--help)        usage 0 ;;
         *) echo "unknown option: $1" >&2; usage 1 ;;
     esac
@@ -491,21 +494,82 @@ PYEOF
 fi
 
 # ------------------------------------------------------------- seed image --
-SEED="$OUT_DIR/seed.iso"
+# Exactly user-data + meta-data are staged into a clean directory first, so
+# no stray files (like a previous seed.iso) end up inside the image.
+SEED=${SEED_OUT:-"$OUT_DIR/seed.iso"}
+STAGE="$OUT_DIR/.seed-stage"
+rm -rf "$STAGE" "$SEED"
+mkdir -p "$STAGE"
+cp "$UD" "$STAGE/user-data"
+cp "$OUT_DIR/meta-data" "$STAGE/meta-data"
+
+build_seed_windows() { # native fallback via IMAPI2 COM (no extra tools)
+    local ps
+    ps=$(command -v powershell.exe || command -v pwsh.exe) || return 1
+    command -v cygpath >/dev/null 2>&1 || return 1
+    local ps1="$OUT_DIR/.make-iso.ps1"
+    cat > "$ps1" <<'PSEOF'
+param([string]$SeedDir, [string]$OutFile, [string]$VolId = 'CIDATA')
+$ErrorActionPreference = 'Stop'
+$fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
+$fsi.FileSystemsToCreate = 3   # ISO9660 + Joliet
+$fsi.VolumeName = $VolId
+$fsi.Root.AddTree($SeedDir, $false)
+$img = $fsi.CreateResultImage()
+Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+public static class IsoWriter {
+    public static void Write(string path, object stream, int blockSize, int totalBlocks) {
+        IStream i = (IStream)stream;
+        using (FileStream o = File.Create(path)) {
+            byte[] buf = new byte[blockSize];
+            IntPtr pcb = Marshal.AllocHGlobal(4);
+            try {
+                for (int b = 0; b < totalBlocks; b++) {
+                    i.Read(buf, blockSize, pcb);
+                    o.Write(buf, 0, Marshal.ReadInt32(pcb));
+                }
+            } finally { Marshal.FreeHGlobal(pcb); }
+        }
+    }
+}
+"@
+[IsoWriter]::Write($OutFile, $img.ImageStream, $img.BlockSize, $img.TotalBlocks)
+PSEOF
+    "$ps" -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+        -File "$(cygpath -w "$ps1")" \
+        -SeedDir "$(cygpath -w "$STAGE")" \
+        -OutFile "$(cygpath -w "$SEED")" >/dev/null
+    local rc=$?
+    rm -f "$ps1"
+    [ $rc -eq 0 ] && [ -s "$SEED" ]
+}
+
+SEED_TOOL=
 if command -v cloud-localds >/dev/null 2>&1; then
-    cloud-localds "$SEED" "$UD" "$OUT_DIR/meta-data"
-    echo "wrote $SEED (cloud-localds)"
+    cloud-localds "$SEED" "$STAGE/user-data" "$STAGE/meta-data" && SEED_TOOL=cloud-localds
 elif command -v xorriso >/dev/null 2>&1; then
     xorriso -as mkisofs -output "$SEED" -volid CIDATA -joliet -rock \
-        "$UD" "$OUT_DIR/meta-data" >/dev/null 2>&1
-    echo "wrote $SEED (xorriso)"
+        "$STAGE" >/dev/null 2>&1 && SEED_TOOL=xorriso
 elif command -v genisoimage >/dev/null 2>&1; then
     genisoimage -output "$SEED" -volid CIDATA -joliet -rock \
-        "$UD" "$OUT_DIR/meta-data" >/dev/null 2>&1
-    echo "wrote $SEED (genisoimage)"
+        "$STAGE" >/dev/null 2>&1 && SEED_TOOL=genisoimage
+elif command -v mkisofs >/dev/null 2>&1; then
+    mkisofs -output "$SEED" -volid CIDATA -joliet -rock \
+        "$STAGE" >/dev/null 2>&1 && SEED_TOOL=mkisofs
+elif build_seed_windows; then
+    SEED_TOOL="PowerShell/IMAPI2"
+fi
+rm -rf "$STAGE"
+
+if [ -n "$SEED_TOOL" ]; then
+    echo "wrote $SEED ($SEED_TOOL) — contains the ZFS passphrase; guard it"
 else
-    echo "note: no cloud-localds/xorriso/genisoimage found — seed.iso not built."
-    echo "      Build it on any Linux box with:"
+    echo "note: seed ISO not built (no cloud-localds/xorriso/genisoimage/mkisofs/powershell)."
+    echo "      On any Linux box:"
     echo "      genisoimage -output seed.iso -volid CIDATA -joliet -rock user-data meta-data"
 fi
 

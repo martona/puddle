@@ -86,11 +86,15 @@ mechanism the GUI uses internally, minus the GUI's opinions:
     --hostname mybox --clevis
 ```
 
-Produces `out/user-data`, `out/meta-data`, and `out/seed.iso` (a NoCloud
-CIDATA image, built if `cloud-localds`/`xorriso`/`genisoimage` is
-available — otherwise build it on any Linux box, or run the generator
-under WSL). A FAT32 USB stick labeled `CIDATA` containing the two files
-works instead of the seed ISO.
+Produces `out/user-data`, `out/meta-data`, and a NoCloud CIDATA seed ISO
+(`out/seed.iso`, or wherever `--iso PATH` points). The ISO is built with
+the first available of `cloud-localds`, `xorriso`, `genisoimage`,
+`mkisofs` — or, on Windows (Git Bash), natively via PowerShell's IMAPI2
+COM API, so no extra tooling is needed anywhere. Only `user-data` and
+`meta-data` are staged into the image, never stray files from `out/`.
+A FAT32 USB stick labeled `CIDATA` containing the two files works
+instead of the seed ISO. Either way the seed **contains the ZFS
+passphrase** — wipe it after installing.
 
 ### Disk selection — read this before pointing at real hardware
 
