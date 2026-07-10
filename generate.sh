@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 #
 # puddle — generate an Ubuntu 26.04 autoinstall config that produces:
-#   * mirrored bpool + rpool across two disks
+#   * bpool + rpool, mirrored across two disks if --disk2 is given,
+#     single-vdev on one disk otherwise
 #   * a minimal flat ZFS layout: exactly one dataset per pool
 #     (rpool/root -> /, bpool/boot -> /boot); no ROOT/ubuntu_XXXX, no
 #     USERDATA, no var/* (--flat drops even those two datasets; experimental)
 #   * fully unattended install (identity + ZFS passphrase supplied here)
 #   * rpool encrypted with the Ubuntu LUKS-keystore scheme (clevis-bindable
-#     later, at your leisure — the keystore zvol is the binding point)
+#     later, at your leisure — the keystore zvol is the binding point);
+#     omit --zfs-passphrase for a plaintext rpool
 #
 # The installer itself is NOT modified; everything is driven through
 # subiquity's autoinstall + curtin storage actions. The one thing curtin
@@ -16,7 +18,8 @@
 # Output: OUT_DIR/user-data, OUT_DIR/meta-data, and (if a mkisofs-alike is
 # available) OUT_DIR/seed.iso — a cloud-init NoCloud seed labeled CIDATA.
 #
-# Usage example (defaults target a 2-disk QEMU VM):
+# Usage example (mirrored + encrypted; drop --disk2/--zfs-passphrase for
+# a single-disk and/or plaintext install):
 #   ./generate.sh --disk1 /dev/vda --disk2 /dev/vdb \
 #       --user marton --password changeme --zfs-passphrase hunter2 \
 #       --hostname mybox
@@ -27,7 +30,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ---------------------------------------------------------------- defaults --
 DISK1=/dev/vda
-DISK2=/dev/vdb
+DISK2=
 PDL_USER=ubuntu
 PDL_PASSWORD=
 PDL_PASSWORD_HASH=
@@ -45,11 +48,12 @@ TIMEZONE=geoip
 OUT_DIR="$SCRIPT_DIR/out"
 
 usage() {
-    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
     cat <<'EOF'
 Options:
   --disk1 SPEC          first disk (default /dev/vda)
-  --disk2 SPEC          second disk (default /dev/vdb)
+  --disk2 SPEC          second disk; omit for a single-disk (non-mirrored)
+                        install.
                         SPEC may be a kernel path (/dev/nvme0n1), a
                         /dev/disk/by-id/... name (model_serial style, NOT
                         wwn-/eui-), a /dev/disk/by-path/... name, or a raw
@@ -61,8 +65,9 @@ Options:
   --password-hash H     pre-hashed password (crypt/$6$; overrides --password)
   --realname NAME       GECOS real name           (default: username)
   --hostname NAME       hostname                  (default puddle)
-  --zfs-passphrase PW   keystore passphrase; required unless --no-encryption
-  --no-encryption       plaintext rpool
+  --zfs-passphrase PW   keystore passphrase; omit for a plaintext rpool
+  --no-encryption       plaintext rpool (implied when --zfs-passphrase
+                        is omitted)
   --flat                EXPERIMENTAL: no datasets at all; the pool root
                         datasets are / and /boot. Failed update-grub
                         (10_linux_zfs) on first hardware contact — default
@@ -107,9 +112,15 @@ done
 # ------------------------------------------------------------- validation --
 err() { echo "error: $*" >&2; exit 1; }
 
-[ "$DISK1" != "$DISK2" ] || err "--disk1 and --disk2 must differ"
-if [ "$ENCRYPTION" = 1 ] && [ -z "$ZFS_PASSPHRASE" ]; then
-    err "--zfs-passphrase is required (or pass --no-encryption)"
+MIRROR=0
+if [ -n "$DISK2" ]; then
+    MIRROR=1
+    [ "$DISK1" != "$DISK2" ] || err "--disk1 and --disk2 must differ"
+fi
+# no passphrase -> plaintext rpool (same as --no-encryption)
+[ -n "$ZFS_PASSPHRASE" ] || ENCRYPTION=0
+if [ "$ENCRYPTION" = 0 ] && [ -n "$ZFS_PASSPHRASE" ]; then
+    echo "warning: --zfs-passphrase ignored because of --no-encryption" >&2
 fi
 if [ -z "$PDL_PASSWORD_HASH" ] && [ -z "$PDL_PASSWORD" ]; then
     err "provide --password or --password-hash"
@@ -164,7 +175,8 @@ disk_selector() { # $1=user-supplied disk spec -> YAML selector fragment
     esac
 }
 SEL1=$(disk_selector "$DISK1")
-SEL2=$(disk_selector "$DISK2")
+SEL2=
+[ "$MIRROR" = 1 ] && SEL2=$(disk_selector "$DISK2")
 
 # ------------------------------------------------------------ size parsing --
 # Sizes are emitted as exact byte integers: human-suffix strings pass through
@@ -264,6 +276,10 @@ cat >> "$UD" <<EOF
     config:
       - {type: disk, id: disk1, $SEL1, ptable: gpt,
          wipe: superblock-recursive, preserve: false}
+EOF
+
+if [ "$MIRROR" = 1 ]; then
+    cat >> "$UD" <<EOF
       - {type: disk, id: disk2, $SEL2, ptable: gpt,
          wipe: superblock-recursive, preserve: false}
 
@@ -292,6 +308,27 @@ cat >> "$UD" <<EOF
          wipe: superblock, partition_name: PDL-RPOOL-A}
       - {type: partition, id: rpart2, device: disk2, number: 3, size: -1,
          wipe: superblock, partition_name: PDL-RPOOL-B}
+EOF
+else
+    cat >> "$UD" <<EOF
+
+      # single-disk layout. GPT partition names give late-commands stable
+      # /dev/disk/by-partlabel/ handles regardless of device naming.
+      - {type: partition, id: esp1, device: disk1, number: 1, size: $ESP_SIZE,
+         flag: boot, wipe: superblock, grub_device: true,
+         partition_name: PDL-ESP-A}
+      - {type: format, id: esp1-fs, volume: esp1, fstype: fat32, label: EFI1}
+      - {type: mount, id: esp1-mount, device: esp1-fs, path: /boot/efi}
+
+      # pool partitions; single-vdev pools, no mirroring
+      - {type: partition, id: bpart1, device: disk1, number: 2,
+         size: $BPOOL_SIZE, wipe: superblock, partition_name: PDL-BPOOL-A}
+      - {type: partition, id: rpart1, device: disk1, number: 3, size: -1,
+         wipe: superblock, partition_name: PDL-RPOOL-A}
+EOF
+fi
+
+cat >> "$UD" <<EOF
 
       # bpool: the pool root dataset IS /boot. GRUB-readable feature set
       # copied verbatim from subiquity's guided-zfs code
@@ -384,10 +421,15 @@ fi
 cat >> "$UD" <<EOF
 
   late-commands:
+    - udevadm settle
+EOF
+
+if [ "$MIRROR" = 1 ]; then
+    cat >> "$UD" <<EOF
+
     # ---- turn both pools into mirrors using disk2's partitions, addressed
     # by the GPT partition names set above. The existing vdev path is read
     # from zpool status because curtin picks its own alias for the device.
-    - udevadm settle
     - >-
       sh -c 'set -e;
       old=\$(zpool status -P bpool | awk '\''\$1 ~ /^\\// {print \$1; exit}'\'');
@@ -396,9 +438,13 @@ cat >> "$UD" <<EOF
       sh -c 'set -e;
       old=\$(zpool status -P rpool | awk '\''\$1 ~ /^\\// {print \$1; exit}'\'');
       zpool attach -w rpool "\$old" /dev/disk/by-partlabel/PDL-RPOOL-B'
+EOF
+fi
+
+cat >> "$UD" <<EOF
 
     # ---- pool cachefile + zfs-list.cache into the target, post-attach so
-    # they describe the mirrored pools (avoids LP: #1993318; same dance as
+    # they describe the final pool shape (avoids LP: #1993318; same dance as
     # subiquity's own examples/ai-zfs-efi-simple.yaml).
     - zpool set cachefile= bpool
     - zpool set cachefile= rpool
@@ -451,11 +497,16 @@ cat >> "$UD" <<EOF
       echo "WARNING: zram generator not installed (no network?)"'
 EOF
 
-cat >> "$UD" <<EOF
+if [ "$ENCRYPTION" = 1 ]; then
+    cat >> "$UD" <<EOF
 
     # ---- scrub secrets from the installer environment (best effort; the
     # seed media itself still holds this file — wipe it after installing)
     - sh -c 'shred -u /run/zfs.key 2>/dev/null || rm -f /run/zfs.key'
+EOF
+fi
+
+cat >> "$UD" <<EOF
     - >-
       sh -c 'rm -f /target/var/log/installer/autoinstall-user-data
       /target/autoinstall.yaml 2>/dev/null; true'
@@ -566,7 +617,11 @@ fi
 rm -rf "$STAGE"
 
 if [ -n "$SEED_TOOL" ]; then
-    echo "wrote $SEED ($SEED_TOOL) — contains the ZFS passphrase; guard it"
+    if [ "$ENCRYPTION" = 1 ]; then
+        echo "wrote $SEED ($SEED_TOOL) — contains the ZFS passphrase; guard it"
+    else
+        echo "wrote $SEED ($SEED_TOOL)"
+    fi
 else
     echo "note: seed ISO not built (no cloud-localds/xorriso/genisoimage/mkisofs/powershell)."
     echo "      On any Linux box:"
@@ -581,4 +636,8 @@ echo "To install: boot the Ubuntu 26.04 DESKTOP ISO with the seed attached"
 echo "(second CD/USB labeled CIDATA), edit the GRUB entry ('e') and append"
 echo "the word:  autoinstall   to the linux line, then boot (F10/Ctrl-X)."
 echo
-echo "WARNING: this will unconditionally wipe $DISK1 and $DISK2."
+if [ "$MIRROR" = 1 ]; then
+    echo "WARNING: this will unconditionally wipe $DISK1 and $DISK2."
+else
+    echo "WARNING: this will unconditionally wipe $DISK1."
+fi
