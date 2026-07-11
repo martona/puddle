@@ -10,6 +10,9 @@
 #   * rpool encrypted with the Ubuntu LUKS-keystore scheme (clevis-bindable
 #     later, at your leisure — the keystore zvol is the binding point);
 #     omit --zfs-passphrase for a plaintext rpool
+#   * optionally (--docker-dataset) pre-creates rpool/docker mounted at
+#     /var/lib/docker so docker.io's postinst won't graft its own
+#     <pool>/var/lib/docker hierarchy onto the pool
 #
 # The installer itself is NOT modified; everything is driven through
 # subiquity's autoinstall + curtin storage actions. The one thing curtin
@@ -40,6 +43,7 @@ SEED_OUT=
 ZFS_PASSPHRASE=
 ENCRYPTION=1
 FLAT=0
+DOCKER_DATASET=0
 ESP_SIZE=1G
 BPOOL_SIZE=2G
 LOCALE=en_US.UTF-8
@@ -48,7 +52,7 @@ TIMEZONE=geoip
 OUT_DIR="$SCRIPT_DIR/out"
 
 usage() {
-    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
     cat <<'EOF'
 Options:
   --disk1 SPEC          first disk (default /dev/vda)
@@ -68,6 +72,12 @@ Options:
   --zfs-passphrase PW   keystore passphrase; omit for a plaintext rpool
   --no-encryption       plaintext rpool (implied when --zfs-passphrase
                         is omitted)
+  --docker-dataset      pre-create rpool/docker mounted at /var/lib/docker.
+                        Ubuntu's docker.io postinst detects ZFS-on-root and
+                        creates <pool>/var/lib/docker plus canmount=off
+                        scaffolding on EVERY package configure unless a
+                        dataset is already mounted there; this satisfies
+                        its guard from first boot
   --flat                EXPERIMENTAL: no datasets at all; the pool root
                         datasets are / and /boot. Failed update-grub
                         (10_linux_zfs) on first hardware contact — default
@@ -94,6 +104,7 @@ while [ $# -gt 0 ]; do
         --hostname)       PDL_HOSTNAME=$2; shift 2 ;;
         --zfs-passphrase) ZFS_PASSPHRASE=$2; shift 2 ;;
         --no-encryption)  ENCRYPTION=0; shift ;;
+        --docker-dataset) DOCKER_DATASET=1; shift ;;
         --flat)           FLAT=1; shift ;;
         --esp-size)       ESP_SIZE=$2; shift 2 ;;
         --bpool-size)     BPOOL_SIZE=$2; shift 2 ;;
@@ -414,6 +425,20 @@ if [ "$FLAT" = 0 ]; then
     cat >> "$UD" <<EOF
       - {type: zfs, id: rpool-root, pool: rpool, volume: /root,
          properties: {canmount: 'on', mountpoint: /}}
+EOF
+fi
+
+if [ "$DOCKER_DATASET" = 1 ]; then
+    cat >> "$UD" <<EOF
+
+      # docker.io's postinst creates <pool>/var/lib/docker (plus
+      # canmount=off /var and /var/lib scaffolding) on EVERY package
+      # configure whenever nothing is mounted at /var/lib/docker
+      # (findmnt guard in debian/docker.io.postinst). Pre-creating the
+      # dataset with an explicit mountpoint satisfies that guard from
+      # first boot, so the pool never grows the scaffolding hierarchy.
+      - {type: zfs, id: rpool-docker, pool: rpool, volume: /docker,
+         properties: {canmount: 'on', mountpoint: /var/lib/docker}}
 EOF
 fi
 
