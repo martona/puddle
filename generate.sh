@@ -46,6 +46,7 @@ FLAT=0
 DOCKER_DATASET=0
 ESP_SIZE=1G
 BPOOL_SIZE=2G
+RPOOL_SIZE=
 LOCALE=en_US.UTF-8
 KB_LAYOUT=us
 TIMEZONE=geoip
@@ -84,6 +85,8 @@ Options:
                         is now one dataset per pool (rpool/root, bpool/boot)
   --esp-size SIZE       EFI system partition size (default 1G)
   --bpool-size SIZE     boot pool partition size  (default 2G)
+  --rpool-size SIZE     rpool partition size (default: rest of disk);
+                        cap it to leave room for extra partitions after it
   --locale L            (default en_US.UTF-8)
   --keyboard L          keyboard layout           (default us)
   --timezone TZ         (default geoip)
@@ -108,6 +111,7 @@ while [ $# -gt 0 ]; do
         --flat)           FLAT=1; shift ;;
         --esp-size)       ESP_SIZE=$2; shift 2 ;;
         --bpool-size)     BPOOL_SIZE=$2; shift 2 ;;
+        --rpool-size)     RPOOL_SIZE=$2; shift 2 ;;
         --locale)         LOCALE=$2; shift 2 ;;
         --keyboard)       KB_LAYOUT=$2; shift 2 ;;
         --timezone)       TIMEZONE=$2; shift 2 ;;
@@ -225,6 +229,18 @@ if [ "$BPOOL_SIZE" -lt $((512 << 20)) ]; then
        Bare numbers are bytes; did you mean ${BPOOL_SIZE_IN}G?"
 fi
 
+# rpool: -1 (curtin: rest of disk) unless capped with --rpool-size
+if [ -n "$RPOOL_SIZE" ]; then
+    RPOOL_SIZE_IN=$RPOOL_SIZE
+    RPOOL_SIZE=$(to_bytes "$RPOOL_SIZE")
+    if [ "$RPOOL_SIZE" -lt $((1 << 30)) ]; then
+        err "--rpool-size $RPOOL_SIZE_IN parses to $RPOOL_SIZE bytes — implausibly small.
+       Bare numbers are bytes; did you mean ${RPOOL_SIZE_IN}G?"
+    fi
+else
+    RPOOL_SIZE=-1
+fi
+
 mkdir -p "$OUT_DIR"
 
 # ------------------------------------------------------------- user-data ---
@@ -315,9 +331,9 @@ if [ "$MIRROR" = 1 ]; then
          size: $BPOOL_SIZE, wipe: superblock, partition_name: PDL-BPOOL-A}
       - {type: partition, id: bpart2, device: disk2, number: 2,
          size: $BPOOL_SIZE, wipe: superblock, partition_name: PDL-BPOOL-B}
-      - {type: partition, id: rpart1, device: disk1, number: 3, size: -1,
+      - {type: partition, id: rpart1, device: disk1, number: 3, size: $RPOOL_SIZE,
          wipe: superblock, partition_name: PDL-RPOOL-A}
-      - {type: partition, id: rpart2, device: disk2, number: 3, size: -1,
+      - {type: partition, id: rpart2, device: disk2, number: 3, size: $RPOOL_SIZE,
          wipe: superblock, partition_name: PDL-RPOOL-B}
 EOF
 else
@@ -334,7 +350,7 @@ else
       # pool partitions; single-vdev pools, no mirroring
       - {type: partition, id: bpart1, device: disk1, number: 2,
          size: $BPOOL_SIZE, wipe: superblock, partition_name: PDL-BPOOL-A}
-      - {type: partition, id: rpart1, device: disk1, number: 3, size: -1,
+      - {type: partition, id: rpart1, device: disk1, number: 3, size: $RPOOL_SIZE,
          wipe: superblock, partition_name: PDL-RPOOL-A}
 EOF
 fi
@@ -655,7 +671,12 @@ fi
 
 echo
 echo "generated: $UD"
-echo "layout per disk: ESP $((ESP_SIZE >> 20)) MiB | bpool $((BPOOL_SIZE >> 20)) MiB | rpool rest-of-disk"
+if [ "$RPOOL_SIZE" = -1 ]; then
+    RPOOL_DESC=rest-of-disk
+else
+    RPOOL_DESC="$((RPOOL_SIZE >> 20)) MiB (capped; space after it stays free)"
+fi
+echo "layout per disk: ESP $((ESP_SIZE >> 20)) MiB | bpool $((BPOOL_SIZE >> 20)) MiB | rpool $RPOOL_DESC"
 echo
 echo "To install: boot the Ubuntu 26.04 DESKTOP ISO with the seed attached"
 echo "(second CD/USB labeled CIDATA), edit the GRUB entry ('e') and append"
