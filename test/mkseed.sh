@@ -6,9 +6,11 @@
 #
 # Adds two things, both for VM debugging only:
 #   * live-installer access: top-level cloud-config keys (outside
-#     autoinstall:) give the installer user password 'test' + your key,
-#     so a failed install can be inspected over SSH (vm.sh forwards
-#     127.0.0.1:$SSHPORT -> guest:22)
+#     autoinstall:) add a 'pdldebug' user (bash, passwordless sudo, your
+#     key) to the live environment, so a running or failed install can be
+#     inspected over SSH (vm.sh forwards 127.0.0.1:$SSHPORT -> guest:22).
+#     ('installer' also gets password 'test' + your key, but its login
+#     shell is the subiquity client, not a shell.)
 #   * autoinstall ssh: installs openssh-server in the target with your key
 # Everything else in autoinstall: is passed through unchanged (it is
 # re-serialized, so formatting/comments differ; the script checks the
@@ -39,6 +41,11 @@ d["ssh_pwauth"] = True
 d["chpasswd"] = {"expire": False,
                  "users": [{"name": "installer", "password": "test", "type": "text"}]}
 d["ssh_authorized_keys"] = [key]
+# the server ISO's 'installer' user gets the subiquity client as its login
+# shell, so add a plain root-capable debug user to the LIVE environment
+d["users"] = ["default", {"name": "pdldebug", "shell": "/bin/bash",
+                          "sudo": "ALL=(ALL) NOPASSWD:ALL",
+                          "ssh_authorized_keys": [key]}]
 with open(dst, "w") as f:
     f.write("#cloud-config\n")
     yaml.safe_dump(d, f, sort_keys=False, width=1000)

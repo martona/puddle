@@ -1,0 +1,30 @@
+#!/bin/sh
+# Installed by puddle (https://github.com/martona/puddle). Runs at the
+# start of every update-grub / grub-mkconfig, before 10_linux_zfs.
+# Manual install: install -m 0755 01_puddle_fstab_clock /etc/grub.d/
+#
+# Ubuntu's 10_linux_zfs uses the stdout of mount(8) as a directory path.
+# When /etc/fstab is newer than systemd's last unit load AND stderr is a
+# terminal, mount prints "(hint) your fstab has been modified, but systemd
+# still uses the old version" to stdout (util-linux sys-utils/mount.c,
+# systemd_hint()). The path becomes garbage, no kernels are found, and
+# grub.cfg gets an empty menu. Interactive runs only (apt in a terminal,
+# manual update-grub); unattended-upgrades has no tty. Two ways to get
+# there:
+#  * /etc/fstab edited without 'systemctl daemon-reload'
+#  * /etc/fstab dated in the future: installed while the clock was ahead
+#    (e.g. a BIOS clock set to a UTC+N local time), later corrected by
+#    NTP. daemon-reload can't clear that until the real clock catches up.
+# Fix both. Never writes to stdout (that would land in grub.cfg).
+f=/etc/fstab
+[ -f "$f" ] || exit 0
+if [ -n "$(find "$f" -maxdepth 0 -newermt now 2>/dev/null)" ]; then
+    touch "$f" && echo "puddle: $f was dated in the future; reset its mtime" >&2
+fi
+# booted systems only; never in a chroot (installer, rescue)
+if [ -d /run/systemd/system ] && ! systemd-detect-virt -q --chroot &&
+   [ "$f" -nt /run/systemd/systemd-units-load ]; then
+    systemctl daemon-reload >&2 &&
+        echo "puddle: ran systemctl daemon-reload ($f changed since last load)" >&2
+fi
+exit 0

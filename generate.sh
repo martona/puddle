@@ -272,11 +272,37 @@ EOF
 # No zfsutils early-command is needed on the server ISO: curtin installs
 # zfsutils-linux into the live environment itself when the storage config
 # has zpool/zfs actions (curtin/block/deps.py).
+cat >> "$UD" <<'EOF'
+
+  early-commands:
+    # ---- clock. Everything the installer writes carries the live env's
+    # idea of "now"; a BIOS clock that's ahead (e.g. set to a UTC+8 local
+    # time at the factory) leaves the target full of future-dated files,
+    # which later breaks update-grub (see 01_puddle_fstab_clock below).
+    # The live env's chrony normally steps the clock within seconds of
+    # boot when NTP is reachable; give it a bounded chance if it hasn't
+    # yet, then persist the result to the RTC. Offline: continue as is.
+    - |
+      synced() { [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ]; }
+      if ! synced; then
+        if command -v chronyc >/dev/null 2>&1; then
+          chronyc waitsync 6 1 0 5 >/dev/null 2>&1 && chronyc makestep >/dev/null 2>&1
+        else
+          i=0; while [ $i -lt 30 ] && ! synced; do i=$((i+1)); sleep 1; done
+        fi
+      fi
+      if synced; then
+        hwclock --systohc --utc 2>/dev/null || true
+        echo "puddle: clock synced, RTC updated: $(date -u)"
+      else
+        echo "puddle: clock NOT synced (no NTP?), continuing: $(date -u)" >&2
+      fi
+      true
+EOF
+
 if [ "$ENCRYPTION" = 1 ]; then
     B64_PASS=$(printf '%s' "$ZFS_PASSPHRASE" | base64 -w0)
     cat >> "$UD" <<EOF
-
-  early-commands:
     # keystore passphrase for curtin (storage config references this path);
     # base64 sidesteps shell quoting; no trailing newline in the decoded
     # bytes, so the keyfile matches what you type at the boot prompt
@@ -561,6 +587,31 @@ cat >> "$UD" <<EOF
       curtin in-target --target=/target -- sh -c
       'if command -v dracut >/dev/null 2>&1; then dracut -f --regenerate-all;
       else update-initramfs -u -k all; fi'
+EOF
+
+# GRUB drop-in, embedded from grub.d/ (single source of truth; the same
+# file can be installed by hand on existing systems). CRs are stripped in
+# case of a CRLF checkout; indented into the YAML literal block.
+DROPIN="$SCRIPT_DIR/grub.d/01_puddle_fstab_clock"
+[ -f "$DROPIN" ] || err "missing $DROPIN"
+grep -q '^PDL$' "$DROPIN" && err "$DROPIN must not contain a line 'PDL'"
+{
+    cat <<'EOF'
+
+    # ---- GRUB drop-in guarding 10_linux_zfs against mount(8)'s stale-
+    # fstab hint (an empty boot menu otherwise; details in the script,
+    # grub.d/01_puddle_fstab_clock in the puddle repo)
+    - |
+      cat > /target/etc/grub.d/01_puddle_fstab_clock <<'PDL'
+EOF
+    tr -d '\r' < "$DROPIN" | sed 's/^/      /'
+    cat <<'EOF'
+      PDL
+      chmod 0755 /target/etc/grub.d/01_puddle_fstab_clock
+EOF
+} >> "$UD"
+
+cat >> "$UD" <<EOF
 
     # ---- GRUB sanity check, verification ONLY. 10_linux_zfs writes
     # entries as root=ZFS="rpool/root" (quoted!), so match just the key.

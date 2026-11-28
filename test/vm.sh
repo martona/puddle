@@ -16,6 +16,11 @@
 # State lives in $PUDDLE_VM_DIR/vm-<name> (default ~/puddle-test).
 # SSHPORT (default 2222) is forwarded from 127.0.0.1 to the guest's :22.
 #
+# VM_RTC sets the guest RTC (qemu -rtc base=...), e.g. a UTC timestamp
+# 8 hours ahead to simulate a mis-set BIOS clock.
+# VM_NET_RESTRICT=1 cuts the guest off from the network (port forward
+# to :22 still works) to simulate an offline install.
+#
 # Disks are emulated NVMe with serials PDLTESTA0001 / PDLTESTB0002, so
 # generate with:  --disk1 PDLTESTA0001 --disk2 PDLTESTB0002
 #
@@ -46,6 +51,9 @@ mon() { printf '%s\n' "$*" | socat - "UNIX-CONNECT:$MON" | tr -d '\r' | grep -v 
 start() { # extra qemu args...
     [ -n "$OVMF_CODE" ] || { echo "install the 'ovmf' package" >&2; exit 1; }
     rm -f "$MON"
+    local rtc=() restrict=
+    [ -z "${VM_RTC:-}" ] || rtc=(-rtc "base=$VM_RTC")
+    [ "${VM_NET_RESTRICT:-0}" != 1 ] || restrict=",restrict=on"
     $SUDO qemu-system-x86_64 -name "puddle-$name" \
         -machine q35,accel=kvm -cpu host -m 6144 -smp 4 \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
@@ -55,7 +63,8 @@ start() { # extra qemu args...
         -drive "file=$W/b.qcow2,if=none,id=db,format=qcow2" \
         -device "nvme,drive=db,serial=PDLTESTB0002" \
         -device virtio-net,netdev=n0 \
-        -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$SSHPORT-:22" \
+        -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$SSHPORT-:22$restrict" \
+        "${rtc[@]}" \
         -display none -vga std \
         -serial "file:$W/serial-$(date +%H%M%S).log" \
         -monitor "unix:$MON,server,nowait" \
