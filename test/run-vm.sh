@@ -3,7 +3,7 @@
 # Iterate on the autoinstall config in a 2-disk UEFI QEMU VM.
 # Run on Linux or WSL2 (WSLg gives you the display window).
 #
-# usage: ./run-vm.sh /path/to/ubuntu-26.04-desktop-amd64.iso [--fresh]
+# usage: ./run-vm.sh /path/to/ubuntu-26.04-{desktop,live-server}-amd64.iso [--fresh]
 #        ./run-vm.sh --boot-installed        # boot the result, no ISO
 #
 # First boot: at the GRUB menu press 'e', append " autoinstall" to the
@@ -57,7 +57,7 @@ ARGS=(
 )
 
 if [ "$BOOT_INSTALLED" = 0 ]; then
-    [ -n "$ISO" ] || { echo "usage: $0 <desktop-iso> [--fresh]" >&2; exit 1; }
+    [ -n "$ISO" ] || { echo "usage: $0 <desktop-or-server-iso> [--fresh]" >&2; exit 1; }
     [ -f "$SEED" ] || { echo "run ../generate.sh first (seed.iso missing)" >&2; exit 1; }
     ARGS+=(
         -drive "file=$ISO,media=cdrom,readonly=on"

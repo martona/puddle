@@ -48,7 +48,9 @@ mechanism the GUI uses internally:
 3. `late-commands` run `zpool attach -w` for each pool onto disk 2's
    partitions. An attached vdev becomes a first-class `mirror-0`,
    indistinguishable from a create-time mirror. Resilvering a fresh
-   install takes seconds.
+   install takes seconds. They then refresh the target's `zpool.cache`,
+   `zfs-list.cache`, `hostid` and `bootfs`, and rebuild the initramfs so
+   it matches the final pool shape.
 4. Both ESPs are marked `grub_device: true` so Ubuntu's grub-multi-install
    maintains both on package updates; only the first is fstab-mounted at
    `/boot/efi`.
@@ -123,14 +125,39 @@ this: give `--disk1/--disk2` any of
 List valid names from the live environment with `ls -l /dev/disk/by-id/`
 or `lsblk -o NAME,MODEL,SERIAL`.
 
-The `zpool attach` late-commands don't depend on disk paths at all: all
-six partitions carry GPT partition names (`PDL-ESP-A` … `PDL-RPOOL-B`) and
-the mirrors are attached via `/dev/disk/by-partlabel/`.
+The `zpool attach` late-commands don't depend on disk paths either: they
+look up disk 2's partitions in curtin's device map
+(`/var/log/installer/device-map.json`, storage action id → kernel node)
+and attach them by a `/dev/disk/by-id/` link to that node.
 
-Then boot the **Ubuntu 26.04 Desktop ISO** with the seed attached as a
-second CD/USB, press `e` at GRUB, append the word `autoinstall` to the
-`linux` line, and boot. It wipes both disks and runs to completion with
-no interaction, ending in a reboot.
+Then boot the **Ubuntu 26.04 Desktop or live-server ISO** with the seed
+attached as a second CD/USB, press `e` at GRUB, append the word
+`autoinstall` to the `linux` line, and boot. It wipes both disks and runs
+to completion with no interaction, ending in a reboot.
+
+### Desktop vs. server ISO
+
+Same `user-data` for both, but the installers differ in ways that matter:
+
+* **Partitioning engine.** Subiquity takes its storage version from the
+  kernel command line (`subiquity-storage-version=`, default 1), not from
+  `storage: version: 2` in the autoinstall. The desktop installer runs
+  v2; the server ISO runs curtin's **v1** partitioner, which silently
+  ignores `partition_name` — so the GPT names (`PDL-ESP-A` …) only exist
+  on desktop installs, and nothing may rely on `/dev/disk/by-partlabel/`.
+* **ZFS userspace.** It isn't in the server live environment; curtin
+  installs `zfsutils-linux` there on demand. Live env and target then
+  each generate their own `/etc/hostid`, so late-commands copy the live
+  one (the one the pools were created under) into the target.
+* **Initramfs.** Curthooks builds it before late-commands, i.e. before
+  the mirror attach and the final `zpool.cache` copy, so late-commands
+  rebuild it (`dracut -f --regenerate-all`; `update-initramfs` on
+  initramfs-tools systems).
+
+If a late-command fails, subiquity stops right there: everything after it
+(cache copies, hostid, initramfs rebuild) never runs, and the pools are
+never exported. Fixing up such a half-install by hand means doing all of
+the remaining late-commands, not just the one that failed.
 
 ## Clevis / TPM auto-unlock
 
@@ -164,4 +191,20 @@ The install-time passphrase stays as a fallback keyslot.
 | path | purpose |
 |---|---|
 | `generate.sh` | emits `out/user-data` + `out/meta-data` + `out/seed.iso` |
-| `test/run-vm.sh` | 2-disk UEFI QEMU harness for the iterate-until-green loop |
+| `test/run-vm.sh` | 2-disk UEFI QEMU harness, interactive (GRUB edit, display window) |
+| `test/vm.sh` | headless, scriptable version: direct-kernel boot with `autoinstall`, serial log, monitor socket for screenshots/typing |
+| `test/mkseed.sh` | builds a *test-only* seed from generate.sh output that adds SSH access to the live installer and the target |
+
+### Headless test loop (Linux + KVM)
+
+```sh
+./generate.sh --disk1 PDLTESTA0001 --disk2 PDLTESTB0002 \
+    --user u --password test --zfs-passphrase test --out /tmp/pdl
+test/mkseed.sh /tmp/pdl                       # -> /tmp/pdl/seed-test.iso
+test/vm.sh install t ubuntu-26.04.1-live-server-amd64.iso /tmp/pdl/seed-test.iso
+# qemu exits when the installer reboots; on failure it stays at
+# "An error occurred" -- ssh -p 2222 installer@127.0.0.1 (password: test)
+test/vm.sh boot t
+test/vm.sh type t test                        # keystore passphrase
+ssh -p 2222 u@127.0.0.1
+```

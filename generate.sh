@@ -267,15 +267,16 @@ autoinstall:
     update: false
 
   shutdown: reboot
-
-  early-commands:
-    # server live env lacks zfs userspace; no-op on the desktop ISO
-    - command -v zpool >/dev/null 2>&1 || apt-get install -y zfsutils-linux
 EOF
 
+# No zfsutils early-command is needed on the server ISO: curtin installs
+# zfsutils-linux into the live environment itself when the storage config
+# has zpool/zfs actions (curtin/block/deps.py).
 if [ "$ENCRYPTION" = 1 ]; then
     B64_PASS=$(printf '%s' "$ZFS_PASSPHRASE" | base64 -w0)
     cat >> "$UD" <<EOF
+
+  early-commands:
     # keystore passphrase for curtin (storage config references this path);
     # base64 sidesteps shell quoting; no trailing newline in the decoded
     # bytes, so the keyfile matches what you type at the boot prompt
@@ -290,8 +291,10 @@ fi
 # With --flat the pool roots ARE the filesystems (canmount=on, no datasets).
 if [ "$FLAT" = 1 ]; then
     POOL_CANMOUNT="'on'"
+    ROOT_DATASET=rpool
 else
     POOL_CANMOUNT="'off'"
+    ROOT_DATASET=rpool/root
 fi
 
 cat >> "$UD" <<EOF
@@ -312,8 +315,9 @@ if [ "$MIRROR" = 1 ]; then
 
       # ESPs on both disks; both marked grub_device so grub-multi-install
       # keeps them in sync on grub package updates. Only the first is in
-      # fstab at /boot/efi. GPT partition names give late-commands stable
-      # /dev/disk/by-partlabel/ handles regardless of device naming.
+      # fstab at /boot/efi. GPT partition names are cosmetic: only the
+      # desktop installer (curtin v2 partitioning) writes them; the server
+      # installer's v1 partitioner ignores partition_name.
       - {type: partition, id: esp1, device: disk1, number: 1, size: $ESP_SIZE,
          flag: boot, wipe: superblock, grub_device: true,
          partition_name: PDL-ESP-A}
@@ -339,8 +343,8 @@ EOF
 else
     cat >> "$UD" <<EOF
 
-      # single-disk layout. GPT partition names give late-commands stable
-      # /dev/disk/by-partlabel/ handles regardless of device naming.
+      # single-disk layout. GPT partition names are cosmetic (written by
+      # the desktop installer only; see the mirrored layout's note).
       - {type: partition, id: esp1, device: disk1, number: 1, size: $ESP_SIZE,
          flag: boot, wipe: superblock, grub_device: true,
          partition_name: PDL-ESP-A}
@@ -466,19 +470,39 @@ cat >> "$UD" <<EOF
 EOF
 
 if [ "$MIRROR" = 1 ]; then
-    cat >> "$UD" <<EOF
+    # quoted heredoc: the script is emitted verbatim (no \$ escaping)
+    cat >> "$UD" <<'EOF'
 
-    # ---- turn both pools into mirrors using disk2's partitions, addressed
-    # by the GPT partition names set above. The existing vdev path is read
-    # from zpool status because curtin picks its own alias for the device.
-    - >-
-      sh -c 'set -e;
-      old=\$(zpool status -P bpool | awk '\''\$1 ~ /^\\// {print \$1; exit}'\'');
-      zpool attach -w bpool "\$old" /dev/disk/by-partlabel/PDL-BPOOL-B'
-    - >-
-      sh -c 'set -e;
-      old=\$(zpool status -P rpool | awk '\''\$1 ~ /^\\// {print \$1; exit}'\'');
-      zpool attach -w rpool "\$old" /dev/disk/by-partlabel/PDL-RPOOL-B'
+    # ---- turn both pools into mirrors using disk2's partitions.
+    # The new partition is found via curtin's device map (storage action
+    # id -> kernel node, /var/log/installer/device-map.json, written by
+    # both installers). NOT via /dev/disk/by-partlabel: the server
+    # installer runs curtin's v1 partitioner (subiquity's storage version
+    # comes from the kernel cmdline, subiquity-storage-version=, default 1;
+    # 'storage: version: 2' in autoinstall does not change it) and v1
+    # silently ignores partition_name, so by-partlabel doesn't exist there.
+    # A by-id link to the same node is preferred so the pool records a
+    # persistent name. The existing vdev is read from zpool status because
+    # curtin picks its own alias for it.
+    - |
+      set -eu
+      map=/var/log/installer/device-map.json
+      attach() { # pool, device-map action id, partlabel fallback
+        dev=$(sed -n "s/.*\"$2\": *\"\([^\"]*\)\".*/\1/p" "$map" 2>/dev/null || true)
+        [ -n "$dev" ] || dev=/dev/disk/by-partlabel/$3
+        if [ ! -b "$dev" ]; then
+          echo "puddle: no block device for $2 (tried '$dev')" >&2; exit 1
+        fi
+        real=$(readlink -f "$dev")
+        for l in /dev/disk/by-id/*; do
+          if [ "$(readlink -f "$l")" = "$real" ]; then dev=$l; break; fi
+        done
+        old=$(zpool status -P "$1" | awk '$1 ~ /^\// {print $1; exit}')
+        echo "puddle: zpool attach -w $1 $old $dev"
+        zpool attach -w "$1" "$old" "$dev"
+      }
+      attach bpool bpart2 PDL-BPOOL-B
+      attach rpool rpart2 PDL-RPOOL-B
 EOF
 fi
 
@@ -519,6 +543,24 @@ cat >> "$UD" <<EOF
       curtin in-target --target=/target -- sh -c
       'dpkg -s zfs-initramfs >/dev/null 2>&1 ||
       dpkg -s zfs-dracut >/dev/null 2>&1'
+
+    # ---- bootfs, so root=zfs:AUTO (manual/recovery boots) finds the root;
+    # GRUB's generated entries name the dataset explicitly either way
+    - zpool set bootfs=$ROOT_DATASET rpool
+
+    # ---- hostid + initramfs. The pools were created under the LIVE
+    # environment's hostid, which the target doesn't share on the server
+    # ISO (there zfsutils is installed into live env and target
+    # separately, each generating its own /etc/hostid); a pool stamped
+    # with a foreign hostid won't auto-import in the initramfs if it was
+    # ever left unexported. And curthooks built the initramfs BEFORE the
+    # zpool attach + cachefile copy above, so it carries the
+    # single-vdev zpool.cache. Sync the hostid, then rebuild.
+    - sh -c '[ ! -s /etc/hostid ] || cp -f /etc/hostid /target/etc/hostid'
+    - >-
+      curtin in-target --target=/target -- sh -c
+      'if command -v dracut >/dev/null 2>&1; then dracut -f --regenerate-all;
+      else update-initramfs -u -k all; fi'
 
     # ---- GRUB sanity check, verification ONLY. 10_linux_zfs writes
     # entries as root=ZFS="rpool/root" (quoted!), so match just the key.
@@ -678,9 +720,10 @@ else
 fi
 echo "layout per disk: ESP $((ESP_SIZE >> 20)) MiB | bpool $((BPOOL_SIZE >> 20)) MiB | rpool $RPOOL_DESC"
 echo
-echo "To install: boot the Ubuntu 26.04 DESKTOP ISO with the seed attached"
-echo "(second CD/USB labeled CIDATA), edit the GRUB entry ('e') and append"
-echo "the word:  autoinstall   to the linux line, then boot (F10/Ctrl-X)."
+echo "To install: boot the Ubuntu 26.04 desktop or live-server ISO with the"
+echo "seed attached (second CD/USB labeled CIDATA), edit the GRUB entry ('e')"
+echo "and append the word:  autoinstall   to the linux line, then boot"
+echo "(F10/Ctrl-X)."
 echo
 if [ "$MIRROR" = 1 ]; then
     echo "WARNING: this will unconditionally wipe $DISK1 and $DISK2."
